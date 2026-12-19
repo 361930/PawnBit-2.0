@@ -1,20 +1,45 @@
-import multiprocess
-from stockfish import Stockfish
-import pyautogui
-import time
-import sys
 import os
-import chess
 import re
-from collections import defaultdict
+import sys
+import time
+from typing import Dict, List, Optional
+
+import chess
+import keyboard
+import multiprocess
+import pyautogui
+from stockfish import Stockfish
+
 from grabbers.chesscom_grabber import ChesscomGrabber
 from grabbers.lichess_grabber import LichessGrabber
-from utilities import char_to_num, attach_to_session
-import keyboard
+from utilities import attach_to_session, char_to_num
 
 
 class StockfishBot(multiprocess.Process):
-    def __init__(self, chrome_url, chrome_session_id, website, pipe, overlay_queue, stockfish_path, enable_manual_mode, enable_mouseless_mode, enable_non_stop_puzzles, enable_non_stop_matches, mouse_latency, bongcloud, slow_mover, skill_level, stockfish_depth, memory, cpu_threads):
+    def __init__(
+        self,
+        chrome_url,
+        chrome_session_id,
+        website,
+        pipe,
+        overlay_queue,
+        stockfish_path,
+        enable_manual_mode,
+        enable_mouseless_mode,
+        enable_non_stop_puzzles,
+        enable_non_stop_matches,
+        mouse_latency,
+        bongcloud,
+        slow_mover,
+        skill_level,
+        stockfish_depth,
+        memory,
+        cpu_threads,
+        eval_only_mode=False,
+        top_moves_count=3,
+        pv_length=6,
+        manual_hotkey="3",
+    ):
         multiprocess.Process.__init__(self)
 
         self.chrome_url = chrome_url
@@ -32,31 +57,29 @@ class StockfishBot(multiprocess.Process):
         self.slow_mover = slow_mover
         self.skill_level = skill_level
         self.stockfish_depth = stockfish_depth
-        self.grabber = None
         self.memory = memory
         self.cpu_threads = cpu_threads
+        self.eval_only_mode = eval_only_mode
+        self.top_moves_count = max(1, min(10, int(top_moves_count)))
+        self.pv_length = max(2, min(12, int(pv_length)))
+        self.manual_hotkey = manual_hotkey or "3"
+
+        self.grabber = None
         self.is_white = None
-        self.driver = None # Driver for this process
-        # Removed self.move_counts
+        self.driver = None
 
-    # Converts a move to screen coordinates
-    # Example: "a1" -> (x, y)
     def move_to_screen_pos(self, move):
-        # Get the web element of the board
         board_elem = self.grabber.get_board()
-
-        # Get the absolute top left corner of the website's viewport using JavaScript
-        canvas_x_offset = self.driver.execute_script("return window.screenX + (window.outerWidth - window.innerWidth) / 2")
-        canvas_y_offset = self.driver.execute_script("return window.screenY + window.outerHeight - window.innerHeight")
-
-        # Get the absolute board position on the screen
+        canvas_x_offset = self.driver.execute_script(
+            "return window.screenX + (window.outerWidth - window.innerWidth) / 2"
+        )
+        canvas_y_offset = self.driver.execute_script(
+            "return window.screenY + window.outerHeight - window.innerHeight"
+        )
         board_x = canvas_x_offset + board_elem.location["x"]
         board_y = canvas_y_offset + board_elem.location["y"]
+        square_size = board_elem.size["width"] / 8
 
-        # Get the size of a single square
-        square_size = board_elem.size['width'] / 8
-
-        # Depending on the player color, the board is flipped, so the coordinates need to be adjusted
         if self.is_white:
             x = board_x + square_size * (char_to_num(move[0]) - 1) + square_size / 2
             y = board_y + square_size * (8 - int(move[1])) + square_size / 2
@@ -66,25 +89,17 @@ class StockfishBot(multiprocess.Process):
 
         return x, y
 
-    def get_move_pos(self, move):  # sourcery skip: remove-redundant-slice-index
-        # Get the start and end position screen coordinates
+    def get_move_pos(self, move):
         start_pos_x, start_pos_y = self.move_to_screen_pos(move[0:2])
         end_pos_x, end_pos_y = self.move_to_screen_pos(move[2:4])
-
         return (start_pos_x, start_pos_y), (end_pos_x, end_pos_y)
 
-
-    def make_move(self, move):  # sourcery skip: extract-method
-        # Get the start and end position screen coordinates
+    def make_move(self, move):
         start_pos, end_pos = self.get_move_pos(move)
-
-        # Drag the piece from the start to the end position
         pyautogui.moveTo(start_pos[0], start_pos[1])
         time.sleep(self.mouse_latency)
         pyautogui.dragTo(end_pos[0], end_pos[1])
 
-        # Check for promotion. If there is a promotion,
-        # promote to the corresponding piece type
         if len(move) == 5:
             time.sleep(0.1)
             end_pos_x = None
@@ -95,9 +110,9 @@ class StockfishBot(multiprocess.Process):
                 end_pos_x, end_pos_y = self.move_to_screen_pos(move[2] + str(int(move[3]) - 2))
             elif move[4] == "b":
                 end_pos_x, end_pos_y = self.move_to_screen_pos(move[2] + str(int(move[3]) - 3))
-
-            pyautogui.moveTo(x=end_pos_x, y=end_pos_y)
-            pyautogui.click(button='left')
+            if end_pos_x is not None and end_pos_y is not None:
+                pyautogui.moveTo(x=end_pos_x, y=end_pos_y)
+                pyautogui.click(button="left")
 
     def wait_for_gui_to_delete(self):
         while self.pipe.recv() != "DELETE":
@@ -113,36 +128,153 @@ class StockfishBot(multiprocess.Process):
         self.grabber.click_game_next()
         self.pipe.send("RESTART")
         self.wait_for_gui_to_delete()
-    
+
     def send_evaluation(self, stockfish):
         try:
             evaluation = stockfish.get_evaluation()
-            self.pipe.send({'type': 'EVAL', 'data': evaluation})
-        except Exception as e:
-            print(f"Error sending evaluation: {e}")
+            self.pipe.send({"type": "EVAL", "data": evaluation})
+        except Exception as exc:
+            print(f"Error sending evaluation: {exc}")
 
-    # Removed classify_move
+    def _get_multipv_lines(self, stockfish: Stockfish, board: chess.Board, num_lines: int) -> List[Dict]:
+        """
+        Query Stockfish once with MultiPV=num_lines and parse full PV lines
+        directly from UCI output so 1..10 candidate sequences compute rapidly.
+        Falls back to stockfish.get_top_moves if direct UCI read fails.
+        """
+        lines_by_idx: Dict[int, Dict] = {}
+        try:
+            stockfish._put(f"setoption name MultiPV value {num_lines}")
+            stockfish._put(f"position fen {board.fen()}")
+            stockfish._put(f"go depth {self.stockfish_depth}")
+
+            while True:
+                raw_line = stockfish._read_line()
+                if raw_line.startswith("bestmove"):
+                    break
+                if " multipv " in raw_line and " pv " in raw_line:
+                    tokens = raw_line.split()
+                    try:
+                        mpv_idx = int(tokens[tokens.index("multipv") + 1])
+                    except (ValueError, IndexError):
+                        continue
+
+                    cp_val: Optional[int] = None
+                    mate_val: Optional[int] = None
+                    if "score" in tokens:
+                        s_idx = tokens.index("score")
+                        if s_idx + 2 < len(tokens):
+                            s_type = tokens[s_idx + 1]
+                            try:
+                                s_num = int(tokens[s_idx + 2])
+                                if s_type == "cp":
+                                    cp_val = s_num
+                                elif s_type == "mate":
+                                    mate_val = s_num
+                            except ValueError:
+                                pass
+
+                    pv_idx = tokens.index("pv")
+                    pv_uci = tokens[pv_idx + 1 : pv_idx + 1 + self.pv_length]
+                    if not pv_uci:
+                        continue
+
+                    lines_by_idx[mpv_idx] = {
+                        "Move": pv_uci[0],
+                        "Centipawn": cp_val,
+                        "Mate": mate_val,
+                        "pv_uci": pv_uci,
+                    }
+
+            stockfish._put("setoption name MultiPV value 1")
+            if lines_by_idx:
+                return [lines_by_idx[k] for k in sorted(lines_by_idx.keys())[:num_lines]]
+        except Exception as exc:
+            print(f"[StockfishBot] Fast MultiPV fallback: {exc}")
+            try:
+                stockfish._put("setoption name MultiPV value 1")
+            except Exception:
+                pass
+
+        # Fallback to stockfish wrapper (returns White-POV scores)
+        fallback = stockfish.get_top_moves(num_lines) or []
+        for entry in fallback:
+            entry["pv_uci"] = [entry["Move"]]
+            entry["white_pov"] = True
+        return fallback
+
+    def _format_pv_sequence(self, board: chess.Board, pv_uci: List[str]) -> Dict:
+        """Convert a list of UCI moves into clean horizontal SAN notation and move lists."""
+        temp = board.copy()
+        pv_san: List[str] = []
+        valid_uci: List[str] = []
+        tokens: List[str] = []
+
+        for idx, uci_str in enumerate(pv_uci):
+            try:
+                mv = chess.Move.from_uci(uci_str)
+                if mv not in temp.legal_moves:
+                    break
+                san = temp.san(mv)
+                move_num = temp.fullmove_number
+                if temp.turn == chess.WHITE:
+                    tokens.append(f"{move_num}. {san}")
+                else:
+                    if idx == 0:
+                        tokens.append(f"{move_num}... {san}")
+                    else:
+                        tokens.append(san)
+                pv_san.append(san)
+                valid_uci.append(uci_str)
+                temp.push(mv)
+            except Exception:
+                break
+
+        return {
+            "pv_san": pv_san,
+            "pv_uci": valid_uci,
+            "sequence": " ".join(tokens),
+        }
+
+    def _check_live_commands(self):
+        """Process non-blocking runtime config updates from the GUI pipe."""
+        while self.pipe.poll():
+            msg = self.pipe.recv()
+            if isinstance(msg, dict) and msg.get("type") == "UPDATE_SETTINGS":
+                cfg = msg.get("data", {})
+                if "eval_only_mode" in cfg:
+                    self.eval_only_mode = bool(cfg["eval_only_mode"])
+                    if self.eval_only_mode:
+                        self.overlay_queue.put([])
+                        self.pipe.send({"type": "TOP_MOVES", "data": []})
+                if "top_moves_count" in cfg:
+                    self.top_moves_count = max(1, min(10, int(cfg["top_moves_count"])))
+                if "pv_length" in cfg:
+                    self.pv_length = max(2, min(12, int(cfg["pv_length"])))
+                if "manual_hotkey" in cfg:
+                    self.manual_hotkey = str(cfg["manual_hotkey"] or "3")
 
     def run(self):
-        # sourcery skip: extract-duplicate-method, switch, use-fstring-for-concatenation
         if self.website == "chesscom":
             self.grabber = ChesscomGrabber(self.chrome_url, self.chrome_session_id)
         else:
             self.grabber = LichessGrabber(self.chrome_url, self.chrome_session_id)
 
-        # Attach to the browser session to get window coordinates and execute scripts
         self.driver = attach_to_session(self.chrome_url, self.chrome_session_id)
 
-        # Initialize Stockfish
         parameters = {
             "Threads": self.cpu_threads,
             "Hash": self.memory,
             "Ponder": "true",
             "Slow Mover": self.slow_mover,
-            "Skill Level": self.skill_level
+            "Skill Level": self.skill_level,
         }
         try:
-            stockfish = Stockfish(path=self.stockfish_path, depth=self.stockfish_depth, parameters=parameters)
+            stockfish = Stockfish(
+                path=self.stockfish_path,
+                depth=self.stockfish_depth,
+                parameters=parameters,
+            )
         except PermissionError:
             self.pipe.send("ERR_PERM")
             return
@@ -151,219 +283,202 @@ class StockfishBot(multiprocess.Process):
             return
 
         try:
-            # Return if the board element is not found
             self.grabber.update_board_elem()
             if self.grabber.get_board() is None:
                 self.pipe.send("ERR_BOARD")
                 return
 
-            square_size = self.grabber.get_board().size['width'] / 8
+            square_size = self.grabber.get_board().size["width"] / 8
 
-            # Find out what color the player has
             self.is_white = self.grabber.is_white()
             if self.is_white is None:
                 self.pipe.send("ERR_COLOR")
                 return
-            
-            self.pipe.send({'type': 'PLAYER_COLOR', 'data': self.is_white})
 
-            # Get the starting position
-            # Return if the starting position is not found
+            self.pipe.send({"type": "PLAYER_COLOR", "data": self.is_white})
+
             move_list = self.grabber.get_move_list()
             if move_list is None:
                 self.pipe.send("ERR_MOVES")
                 return
 
-            # Check if the game is over
             score_pattern = r"([0-9]+)\-([0-9]+)"
             if len(move_list) > 0 and re.match(score_pattern, move_list[-1]):
                 self.pipe.send("ERR_GAMEOVER")
                 return
 
-            # Update the board with the starting position
             board = chess.Board()
-            for move in move_list:
-                board.push_san(move)
-            move_list_uci = [move.uci() for move in board.move_stack]
+            for mv_san in move_list:
+                board.push_san(mv_san)
+            move_list_uci = [mv.uci() for mv in board.move_stack]
 
-            # Update Stockfish with the starting position
             stockfish.set_position(move_list_uci)
-
-            # Notify GUI that bot is ready
             self.pipe.send("START")
 
-            # Send the first moves to the GUI (if there are any)
             if len(move_list) > 0:
                 self.pipe.send("M_MOVE" + ",".join(move_list))
 
             self.send_evaluation(stockfish)
 
-            # Start the game loop
+            # Main game loop
             while True:
-                # Act if it is the player's turn
-                if (self.is_white and board.turn == chess.WHITE) or (not self.is_white and board.turn == chess.BLACK):
-                    
-                    # Removed eval_before and player_turn, no longer classifying
-                    
-                    # Think of a move to play
-                    move = None
-                    move_count = len(board.move_stack)
-                    if self.bongcloud and move_count <= 3:
-                        if move_count == 0:
-                            move = "e2e3"
-                        elif move_count == 1:
-                            move = "e7e6"
-                        elif move_count == 2:
-                            move = "e1e2"
-                        elif move_count == 3:
-                            move = "e8e7"
+                self._check_live_commands()
 
-                        # Hardcoded bongcloud move is not legal,
-                        # so find a legal move
+                # --- EVAL-ONLY MODE: passively track moves & stream live eval ---
+                if self.eval_only_mode:
+                    self.overlay_queue.put([])
+                    previous_move_list = move_list.copy()
+                    while True:
+                        self._check_live_commands()
+                        if not self.eval_only_mode:
+                            break
+                        if self.grabber.is_game_over():
+                            return
+                        current_moves = self.grabber.get_move_list()
+                        if current_moves is None:
+                            return
+                        if len(current_moves) > len(previous_move_list):
+                            new_moves = current_moves[len(previous_move_list) :]
+                            move_list = current_moves
+                            for nm in new_moves:
+                                board.push_san(nm)
+                                stockfish.make_moves_from_current_position([str(board.peek())])
+                                self.pipe.send({"type": "MOVE", "data": {"move": nm}})
+                            self.send_evaluation(stockfish)
+                            if board.is_checkmate():
+                                return
+                            break
+                        time.sleep(0.08)
+                    continue
+
+                # --- PLAYER TURN ---
+                if (self.is_white and board.turn == chess.WHITE) or (
+                    not self.is_white and board.turn == chess.BLACK
+                ):
+                    move = None
+                    top_moves: List[Dict] = []
+                    move_count = len(board.move_stack)
+
+                    if self.bongcloud and move_count <= 3:
+                        bong_map = {0: "e2e3", 1: "e7e6", 2: "e1e2", 3: "e8e7"}
+                        move = bong_map[move_count]
                         if not board.is_legal(chess.Move.from_uci(move)):
                             move = stockfish.get_best_move()
                     else:
                         if self.enable_manual_mode:
-                            top_moves = stockfish.get_top_moves(3)
+                            top_moves = self._get_multipv_lines(stockfish, board, self.top_moves_count)
                             if top_moves:
-                                move = top_moves[0]['Move']
+                                move = top_moves[0]["Move"]
                             else:
-                                move = stockfish.get_best_move() # Fallback
+                                move = stockfish.get_best_move()
                         else:
                             move = stockfish.get_best_move()
 
-
-                    # Wait for keypress or player movement if in manual mode
                     self_moved = False
                     if self.enable_manual_mode:
-                        if 'top_moves' in locals() and top_moves:
+                        if top_moves:
                             overlay_moves = []
-                            gui_moves_data = [] # Renamed from gui_moves
-                            current_move_number = board.fullmove_number
-                            is_white_turn = board.turn == chess.WHITE
-                            
-                            # *** FIX ***
-                            # Save the original FEN position to restore Stockfish later
-                            original_fen = stockfish.get_fen_position()
-                            
+                            gui_moves_data = []
+                            base_fen = board.fen()
+
                             for i, move_info in enumerate(top_moves):
-                                move_uci = move_info['Move']
+                                move_uci = move_info["Move"]
                                 start_pos, end_pos = self.get_move_pos(move_uci)
-                                overlay_moves.append({
-                                    'coords': ((int(start_pos[0]), int(start_pos[1])), (int(end_pos[0]), int(end_pos[1]))),
-                                    'rank': i,
-                                    'square_size': square_size
-                                })
+
                                 try:
                                     san_move = board.san(chess.Move.from_uci(move_uci))
                                 except Exception:
                                     san_move = move_uci
 
-                                if move_info['Mate'] is not None:
-                                    mate_val = move_info['Mate']
-                                    if board.turn == chess.BLACK:
-                                        mate_val = -mate_val
-                                    evaluation = f"M{mate_val}"
+                                # Keep score in the active player's perspective (+ = advantage for player)
+                                mate_raw = move_info.get("Mate")
+                                cp_raw = move_info.get("Centipawn")
+                                from_white_pov = bool(move_info.get("white_pov", False))
+                                flip_to_player = from_white_pov and (board.turn == chess.BLACK)
+                                if mate_raw is not None:
+                                    mate_val = -mate_raw if flip_to_player else mate_raw
+                                    evaluation = f"M{mate_val}" if mate_val > 0 else f"-M{abs(mate_val)}"
+                                    cp_norm = 10000 if mate_val > 0 else -10000
+                                elif cp_raw is not None:
+                                    cp_norm = -cp_raw if flip_to_player else cp_raw
+                                    evaluation = "0.00" if cp_norm == 0 else f"{cp_norm / 100.0:+.2f}"
                                 else:
-                                    cp = move_info.get('Centipawn')
-                                    if cp is not None:
-                                        if board.turn == chess.BLACK:
-                                            cp = -cp
-                                        evaluation = f"{cp / 100.0:+.2f}"
-                                    else:
-                                        evaluation = "N/A"
-                                
-                                # --- Sequence Generation ---
-                                sequence_moves_san = []
-                                temp_board = board.copy()
-                                
-                                # 1. Add the first move
-                                first_move_obj = chess.Move.from_uci(move_uci)
-                                sequence_moves_san.append(temp_board.san(first_move_obj))
-                                temp_board.push(first_move_obj)
-                                
-                                # Generate next 4 plys
-                                for j in range(4): # 2 more full moves (4 plys)
-                                    # *** FIX ***
-                                    # Set stockfish's internal position to the temp board's FEN
-                                    stockfish.set_fen_position(temp_board.fen())
-                                    # Get the best move from stockfish's internal state
-                                    next_move_uci = stockfish.get_best_move()
-                                    
-                                    if not next_move_uci:
-                                        break
-                                    
-                                    try:
-                                        next_move_obj = chess.Move.from_uci(next_move_uci)
-                                        sequence_moves_san.append(temp_board.san(next_move_obj))
-                                        temp_board.push(next_move_obj)
-                                    except Exception as e:
-                                        print(f"Error processing next move: {e}")
-                                        break
-                                
-                                # --- Format the sequence string (NEW FORMAT - like Image 1) ---
-                                seq_str = ""
-                                max_white_len = 0
-                                
-                                # Determine max width for White's moves for alignment
-                                for k, move_san_str in enumerate(sequence_moves_san):
-                                    if (is_white_turn and k % 2 == 0) or (not is_white_turn and k % 2 != 0):
-                                        # It's White's move
-                                        max_white_len = max(max_white_len, len(move_san_str))
-                                
-                                move_num_counter = current_move_number
-                                for k, move_san_str in enumerate(sequence_moves_san):
-                                    is_white_move_in_seq = (is_white_turn and k % 2 == 0) or (not is_white_turn and k % 2 != 0)
-                                    is_black_move_in_seq = (is_white_turn and k % 2 != 0) or (not is_white_turn and k % 2 == 0)
+                                    cp_norm = 0
+                                    evaluation = "0.00"
 
-                                    if is_white_move_in_seq:
-                                        if seq_str != "" and not seq_str.endswith('\n'): # Ensure newline before new move number
-                                            seq_str += '\n'
-                                        seq_str += f"{move_num_counter}. {move_san_str.ljust(max_white_len + 2)} " # Left-justify White's move
-                                    elif is_black_move_in_seq:
-                                        seq_str += f"{move_san_str}\n" # Black's move, followed by a newline
-                                        
-                                    if not is_white_move_in_seq: # Increment move number after Black's move (or if Black started)
-                                        move_num_counter += 1
+                                overlay_moves.append(
+                                    {
+                                        "coords": (
+                                            (int(start_pos[0]), int(start_pos[1])),
+                                            (int(end_pos[0]), int(end_pos[1])),
+                                        ),
+                                        "rank": i,
+                                        "eval": evaluation,
+                                        "square_size": square_size,
+                                    }
+                                )
 
-                                # If the sequence ends with White's move, add a final newline for consistency
-                                if not seq_str.endswith('\n'):
-                                    seq_str += '\n'
+                                pv_info = self._format_pv_sequence(board, move_info.get("pv_uci", [move_uci]))
+                                gui_moves_data.append(
+                                    {
+                                        "rank": i,
+                                        "move": san_move,
+                                        "uci": move_uci,
+                                        "eval": evaluation,
+                                        "cp": cp_norm,
+                                        "mate": mate_raw,
+                                        "pv_san": pv_info["pv_san"],
+                                        "pv_uci": pv_info["pv_uci"],
+                                        "sequence": pv_info["sequence"],
+                                        "fen": base_fen,
+                                    }
+                                )
 
-
-                                gui_moves_data.append({
-                                    'move': san_move,
-                                    'eval': evaluation,
-                                    'sequence': seq_str.strip()
-                                })
-                                
-                                # *** FIX ***
-                                # Restore stockfish to the original position for the next iteration
-                                stockfish.set_fen_position(original_fen)
-                                
                             self.overlay_queue.put(overlay_moves)
-                            self.pipe.send({'type': 'TOP_MOVES', 'data': gui_moves_data})
+                            self.pipe.send({"type": "TOP_MOVES", "data": gui_moves_data})
                         elif move:
-                            move_start_pos, move_end_pos = self.get_move_pos(move)
-                            self.overlay_queue.put([{'coords':((int(move_start_pos[0]), int(move_start_pos[1])), (int(move_end_pos[0]), int(move_end_pos[1]))), 'rank': 3, 'square_size': square_size}])
-                        
+                            start_pos, end_pos = self.get_move_pos(move)
+                            self.overlay_queue.put(
+                                [
+                                    {
+                                        "coords": (
+                                            (int(start_pos[0]), int(start_pos[1])),
+                                            (int(end_pos[0]), int(end_pos[1])),
+                                        ),
+                                        "rank": 0,
+                                        "square_size": square_size,
+                                    }
+                                ]
+                            )
+
                         if not move:
                             return
 
                         while True:
-                            if keyboard.is_pressed("3"):
+                            self._check_live_commands()
+                            if self.eval_only_mode:
+                                self.overlay_queue.put([])
                                 break
+                            try:
+                                if keyboard.is_pressed(self.manual_hotkey):
+                                    break
+                            except Exception:
+                                pass
 
                             current_move_list = self.grabber.get_move_list()
+                            if current_move_list is None:
+                                return
                             if len(move_list) != len(current_move_list):
                                 self_moved = True
                                 move_list = current_move_list
                                 move_san = move_list[-1]
                                 move = board.parse_san(move_san).uci()
                                 break
-                            time.sleep(0.01)
-                    
-                    # Make the move on the board and update stockfish
+                            time.sleep(0.02)
+
+                        if self.eval_only_mode:
+                            continue
+
                     move_san = board.san(chess.Move.from_uci(move))
                     board.push_uci(move)
                     stockfish.make_moves_from_current_position([move])
@@ -373,22 +488,11 @@ class StockfishBot(multiprocess.Process):
                             self.grabber.make_mouseless_move(move, move_count + 1)
                         else:
                             self.make_move(move)
-                    
-                    # Removed eval_after, move_symbol, move_counts logic
 
                     self.overlay_queue.put([])
-                    # The empty TOP_MOVES message was removed to prevent GUI flicker
-                    # if self.enable_manual_mode:
-                    #    self.pipe.send({'type': 'TOP_MOVES', 'data': []}) # <--- THIS LINE IS REMOVED
-
-                    # Send the move to the GUI (simplified)
-                    move_data = {'move': move_san}
-                    self.pipe.send({'type': 'MOVE', 'data': move_data})
-                    # Removed MOVE_COUNTS send
-                    
+                    self.pipe.send({"type": "MOVE", "data": {"move": move_san}})
                     self.send_evaluation(stockfish)
 
-                    # Check if the game is over
                     if board.is_checkmate():
                         if self.enable_non_stop_puzzles and self.grabber.is_game_puzzles():
                             self.go_to_next_puzzle()
@@ -398,11 +502,10 @@ class StockfishBot(multiprocess.Process):
 
                     time.sleep(0.1)
 
-                # Wait for a response from the opponent
+                # --- OPPONENT TURN ---
                 previous_move_list = move_list.copy()
-                # Removed eval_before, opponent_turn
-                
                 while True:
+                    self._check_live_commands()
                     if self.grabber.is_game_over():
                         if self.enable_non_stop_puzzles and self.grabber.is_game_puzzles():
                             self.go_to_next_puzzle()
@@ -414,16 +517,12 @@ class StockfishBot(multiprocess.Process):
                         return
                     if len(move_list) > len(previous_move_list):
                         break
+                    time.sleep(0.05)
 
-                # Get the move that the opponent made
-                move = move_list[-1]
-                board.push_san(move)
+                opp_move = move_list[-1]
+                board.push_san(opp_move)
                 stockfish.make_moves_from_current_position([str(board.peek())])
-                # Removed eval_after, move_symbol, move_counts logic
-
-                move_data = {'move': move}
-                self.pipe.send({'type': 'MOVE', 'data': move_data})
-                # Removed MOVE_COUNTS send
+                self.pipe.send({"type": "MOVE", "data": {"move": opp_move}})
                 self.send_evaluation(stockfish)
 
                 if board.is_checkmate():
@@ -432,10 +531,8 @@ class StockfishBot(multiprocess.Process):
                     elif self.enable_non_stop_matches and not self.enable_non_stop_puzzles:
                         self.find_new_online_match()
                     return
-        except Exception as e:
-            print(f"An error occurred in stockfish_bot: {e}")
-            exc_type, exc_obj, exc_tb = sys.exc_info()
+        except Exception as exc:
+            print(f"An error occurred in stockfish_bot: {exc}")
+            exc_type, _, exc_tb = sys.exc_info()
             fname = os.path.split(exc_tb.tb_frame.f_code.co_filename)[1]
             print(exc_type, fname, exc_tb.tb_lineno)
-
-
